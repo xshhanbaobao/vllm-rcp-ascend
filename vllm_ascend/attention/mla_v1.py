@@ -9,6 +9,7 @@ from torch import nn
 from vllm.attention.backends.abstract import AttentionBackend, MLAAttentionImpl
 from vllm.attention.backends.utils import PAD_SLOT_ID
 from vllm.config import VllmConfig, get_current_vllm_config
+from vllm.distributed.parallel_state import get_rcp_group
 from vllm.forward_context import ForwardContext, get_forward_context
 from vllm.logger import logger
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
@@ -19,6 +20,7 @@ from vllm.v1.kv_cache_interface import MLAAttentionSpec
 from vllm_ascend import envs
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
+from vllm_ascend.attention.rcp_attention_npu import RcpAttentionNPU
 from vllm_ascend.attention.common_cp import (AscendPCPMetadata,
                                              CPChunkedContextMetadata)
 from vllm_ascend.attention.utils import (AscendCommonAttentionMetadata,
@@ -788,6 +790,17 @@ class AscendMLAImpl(MLAAttentionImpl):
 
         self.speculative_config = self.vllm_config.speculative_config
         self.enable_mlapo = envs.VLLM_ASCEND_ENABLE_MLAPO
+        self.rcp_attention: RcpAttentionNPU | None = None
+        rcp_config = self.vllm_config.parallel_config.rcp_config
+        if rcp_config.enable_rcp and rcp_config.max_rcp_size > 1:
+            try:
+                self.rcp_attention = RcpAttentionNPU(
+                    get_rcp_group(),
+                    max_rcp_size=rcp_config.max_rcp_size,
+                    max_rcp_reqs=rcp_config.max_rcp_reqs,
+                )
+            except AssertionError:
+                self.rcp_attention = None
 
     def _v_up_proj(self, x):
         # Convert from (N, B, L)/(N, B, 1, L) to (N, B, L)
@@ -1331,6 +1344,10 @@ class AscendMLAImpl(MLAAttentionImpl):
         # prefill_q_nope, prefill_q_pe, prefill_k_nope, prefill_k_pe, prefill_value
         has_decode = attn_metadata.num_decodes > 0
         has_prefill = attn_metadata.num_prefills > 0
+        if self.rcp_attention is not None and not has_prefill:
+            # MLA decode currently reuses the existing NPU decode path.
+            # RCP-specific fused communication can be plugged in here.
+            pass
         num_decode_tokens = attn_metadata.num_decode_tokens
         num_actual_tokens = attn_metadata.num_actual_tokens
         if self.fused_qkv_a_proj is not None:

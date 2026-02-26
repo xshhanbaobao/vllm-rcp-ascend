@@ -4,6 +4,7 @@ import torch
 from vllm.config import ParallelConfig, get_current_vllm_config
 from vllm.distributed.parallel_state import (GroupCoordinator, get_dp_group,
                                              get_pp_group, get_tp_group,
+                                             get_rcp_group,
                                              get_world_group,
                                              init_model_parallel_group)
 
@@ -38,6 +39,15 @@ def init_ascend_model_parallel(parallel_config: ParallelConfig, ):
     world_size = torch.distributed.get_world_size()
     backend = torch.distributed.get_backend(get_world_group().device_group)
     vllm_config = get_current_vllm_config()
+    if parallel_config.rcp_config.enable_rcp and parallel_config.rcp_config.max_rcp_size > 1:
+        # RCP group is initialized by vLLM core parallel_state.
+        # Accessing it here validates the group is ready on Ascend too.
+        try:
+            _ = get_rcp_group()
+        except AssertionError as e:
+            raise RuntimeError(
+                "RCP is enabled, but RCP communication group is not initialized."
+            ) from e
     global_tp_size = parallel_config.tensor_parallel_size
     global_dp_size = parallel_config.data_parallel_size
     global_pp_size = parallel_config.pipeline_parallel_size

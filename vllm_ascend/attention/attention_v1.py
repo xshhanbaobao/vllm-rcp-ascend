@@ -27,6 +27,7 @@ from vllm.attention.backends.abstract import (AttentionBackend, AttentionImpl,
 from vllm.attention.backends.registry import (AttentionBackendEnum,
                                               register_backend)
 from vllm.config import VllmConfig, get_current_vllm_config
+from vllm.distributed.parallel_state import get_rcp_group
 from vllm.forward_context import ForwardContext, get_forward_context
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.utils import AttentionCGSupport
@@ -38,6 +39,7 @@ from vllm_ascend.attention.utils import (AscendCommonAttentionMetadata,
                                          AscendMetadataForPrefill, enable_cp,
                                          split_decodes_and_prefills,
                                          using_paged_attention)
+from vllm_ascend.attention.rcp_attention_npu import RcpAttentionNPU
 from vllm_ascend.compilation.acl_graph import (get_graph_params,
                                                update_graph_params_workspaces)
 from vllm_ascend.utils import (AscendDeviceType, get_ascend_device_type,
@@ -312,6 +314,17 @@ class AscendAttentionBackendImpl(AttentionImpl):
         self.num_queries_per_kv = self.num_heads // self.num_kv_heads
         self.key_cache = None
         self.value_cache = None
+        self.rcp_attention: RcpAttentionNPU | None = None
+        rcp_config = self.vllm_config.parallel_config.rcp_config
+        if rcp_config.enable_rcp and rcp_config.max_rcp_size > 1:
+            try:
+                self.rcp_attention = RcpAttentionNPU(
+                    get_rcp_group(),
+                    max_rcp_size=rcp_config.max_rcp_size,
+                    max_rcp_reqs=rcp_config.max_rcp_reqs,
+                )
+            except AssertionError:
+                self.rcp_attention = None
 
     def full_graph_fia(self, query: torch.Tensor, key: torch.Tensor,
                        value: torch.Tensor, attn_metadata: AscendMetadata,
@@ -650,6 +663,19 @@ class AscendAttentionBackendImpl(AttentionImpl):
         attn_metadata: AscendMetadata,
         output: torch.Tensor,
     ):
+        if (
+            self.rcp_attention is not None
+            and attn_metadata.attn_state == AscendAttentionState.DecodeOnly
+        ):
+            return self.rcp_attention.forward(
+                query,
+                key,
+                value,
+                attn_metadata,
+                output,
+                self.forward_fused_infer_attention,
+            )
+
         num_tokens = query.shape[0]
         if (attn_metadata.attn_state == AscendAttentionState.DecodeOnly
                 and using_paged_attention(num_tokens, self.vllm_config)
